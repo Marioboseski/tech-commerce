@@ -250,6 +250,7 @@ changes the app only; migrations already applied to the database stay).
 | ------------------------------- | ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
 | `.github/workflows/ci.yml`      | every pull request and every push to `main` | Server: type check, build and tests (with a MySQL service). Client: lint, formatting, tests, build. Both production images must build |
 | `.github/workflows/release.yml` | a pushed version tag such as `v1.0.1`       | Builds both production images and pushes them to Docker Hub as `1.0.1` and `latest`                                                   |
+| `.github/workflows/deploy.yml`  | started by hand (Run workflow + version)    | On the server: pulls that version, sets `IMAGE_TAG` in `.env.prod`, restarts and waits until everything is healthy                    |
 
 Release a new version from `main`:
 
@@ -259,10 +260,28 @@ git tag v1.0.1
 git push origin v1.0.1
 ```
 
-Then on the server set `IMAGE_TAG=1.0.1` in `.env.prod` and run `pull` and
-`up -d` as shown above. The release workflow needs two repository secrets:
+Then deploy it: **Actions → Deploy → Run workflow**, version `1.0.1` (or on
+the server set `IMAGE_TAG` in `.env.prod` and run `pull` and `up -d` as shown
+above). The release workflow needs two repository secrets:
 `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` (a Docker Hub access token with
 read and write access).
+
+### Deploy setup (once per server)
+
+The deploy runs on a [self-hosted runner](https://docs.github.com/en/actions/hosting-your-own-runners)
+installed on the server, so the server does not have to be reachable from the
+internet.
+
+1. **Settings → Actions → Runners → New self-hosted runner** (Linux): run the
+   shown commands on the server as a normal user in the `docker` group (not
+   root), add the label `tech-commerce-vm`, then install it as a service with
+   `sudo ./svc.sh install && sudo ./svc.sh start`.
+2. **Settings → Secrets and variables → Actions → Variables**: add
+   `DEPLOY_DIR` with the project folder on the server (the one with
+   `.env.prod`).
+3. The repository is public, so in **Settings → Actions → General** require
+   approval for workflows from outside contributors. Otherwise a pull request
+   from a fork could run code on the server's runner.
 
 ### Run the tests locally
 

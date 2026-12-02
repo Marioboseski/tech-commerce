@@ -1,0 +1,92 @@
+# Deploys a published version to the server (Actions -> Deploy -> Run workflow).
+# Runs on a self-hosted runner installed on the server itself, so the server
+# does not need to be reachable from the internet.
+# The secrets stay in .env.prod on the server; only IMAGE_TAG is changed.
+name: Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to deploy, e.g. 1.1.0 (must already be on Docker Hub)"
+        required: true
+
+# Never two deploys at the same time, and never stop one halfway.
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Deploy to the server
+    runs-on: [self-hosted, tech-commerce-vm]
+    timeout-minutes: 15
+
+    env:
+      # Where the project lives on the server (a repository variable).
+      DEPLOY_DIR: ${{ vars.DEPLOY_DIR }}
+
+    steps:
+      # The input goes through env, never straight into the script.
+      - name: Check the version and the server folder
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if ! echo "$INPUT_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::The version must look like 1.1.0 (got '$INPUT_VERSION')"
+            exit 1
+          fi
+          if [ -z "$DEPLOY_DIR" ] || [ ! -f "$DEPLOY_DIR/.env.prod" ]; then
+            echo "::error::Set the DEPLOY_DIR repository variable to the project folder that has .env.prod"
+            exit 1
+          fi
+          echo "version=$INPUT_VERSION" >> "$GITHUB_OUTPUT"
+          echo "previous=$(grep -m1 '^IMAGE_TAG=' "$DEPLOY_DIR/.env.prod" | cut -d= -f2)" >> "$GITHUB_OUTPUT"
+
+      - name: Update the compose file
+        run: git -C "$DEPLOY_DIR" pull --ff-only
+
+      # Pull first: if the version does not exist, nothing on the server has
+      # changed yet. (IMAGE_TAG from the shell wins over the one in .env.prod.)
+      - name: Download the images
+        working-directory: ${{ env.DEPLOY_DIR }}
+        env:
+          IMAGE_TAG: ${{ steps.version.outputs.version }}
+        run: docker compose -f compose.prod.yaml --env-file .env.prod pull
+
+      - name: Set the new version in .env.prod
+        working-directory: ${{ env.DEPLOY_DIR }}
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          sed -i "s/^IMAGE_TAG=.*/IMAGE_TAG=$VERSION/" .env.prod
+          grep -q "^IMAGE_TAG=$VERSION$" .env.prod || {
+            echo "::error::.env.prod has no IMAGE_TAG line to change"
+            exit 1
+          }
+
+      # --wait: only succeeds once the containers are healthy. Migrations run
+      # when the server starts.
+      - name: Start the new version
+        working-directory: ${{ env.DEPLOY_DIR }}
+        run: docker compose -f compose.prod.yaml --env-file .env.prod up -d --wait --wait-timeout 180
+
+      # Only when the deploy itself failed (not the checks above). To go back,
+      # run this workflow again with the previous version.
+      - name: Show the server logs
+        if: failure() && steps.version.outcome == 'success'
+        working-directory: ${{ env.DEPLOY_DIR }}
+        run: docker compose -f compose.prod.yaml --env-file .env.prod logs server --tail 50
+
+      - name: Summary
+        working-directory: ${{ env.DEPLOY_DIR }}
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          PREVIOUS: ${{ steps.version.outputs.previous }}
+        run: |
+          docker compose -f compose.prod.yaml --env-file .env.prod ps
+          echo "Deployed **$VERSION** (was $PREVIOUS)." >> "$GITHUB_STEP_SUMMARY"
